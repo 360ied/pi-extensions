@@ -19,16 +19,21 @@
  *   estimated from streamed characters (calibrated by recent completed steps) unless
  *   the provider reports partial usage mid-stream; the number is corrected against exact
  *   usage when the stream ends, and the default message returns when the run settles.
- * - Transcript: one dim `· 191.4 tok/s` line when the task concludes, matching OpenCode,
- *   which only draws its assistant footer on a terminal step. It is a custom session
- *   entry, so it never reaches the model and still renders after /resume.
+ * - Transcript: one dim `Hy4 flash · 23.6s · 191.4 tok/s` line when the task concludes,
+ *   matching OpenCode, which only draws its assistant footer on a terminal step. The
+ *   time is wall clock from the task's first input to the terminal step's completion,
+ *   formatted like OpenCode's Locale.duration; the model is its display name, or
+ *   `provider/id` when the catalog does not know it. The line is a custom session entry,
+ *   so it never reaches the model and still renders after /resume.
  *
  * As in OpenCode, a response that arrives in a single stream event has a decode window
  * of only a few milliseconds, so its rate is a meaningless large number.
  *
  * OpenCode sources:
- *   packages/util/src/session-turn.ts             tokensPerSecond()
+ *   packages/util/src/session-turn.ts                 tokensPerSecond(), duration()
+ *   packages/util/src/duration.ts                     Locale.duration()
  *   packages/core/src/session/runner/publish-llm-event.ts   first-token/streamed marks
+ *   packages/tui/src/routes/session/rows.ts           terminal-step footer
  */
 
 import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
@@ -68,6 +73,23 @@ export type Measurement = {
 	decodeMs: number;
 	steps: number;
 };
+
+type EntryData = Measurement & {
+	/** Wall-clock milliseconds from the task's first input to the terminal step's completion. */
+	durationMs?: number;
+	/** Display name of the terminal step's model, resolved when the task concluded. */
+	model?: string;
+};
+
+/** Compact elapsed time, matching OpenCode's Locale.duration: 850ms, 12.4s, 3m 5s, 2h 10m, 1d 4h. */
+export function formatDuration(input: number) {
+	const ms = Math.max(0, Math.round(input));
+	if (ms < 1_000) return `${ms}ms`;
+	if (ms < 60_000) return `${(ms / 1_000).toFixed(1)}s`;
+	if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ${Math.floor((ms % 60_000) / 1_000)}s`;
+	if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)}h ${Math.floor((ms % 3_600_000) / 60_000)}m`;
+	return `${Math.floor(ms / 86_400_000)}d ${Math.floor((ms % 86_400_000) / 3_600_000)}h`;
+}
 
 /** The text a `delta` event carries, or undefined for every other stream event. */
 const delta = (update: AssistantMessageEvent) =>
@@ -144,11 +166,20 @@ export default function (pi: ExtensionAPI) {
 	let streaming: Step | undefined;
 	let workingText: string | undefined;
 	let lastLiveAt = 0;
+	/** Created time of the task's first input; OpenCode's duration anchor. */
+	let promptAt: number | undefined;
+	/** Completion of the latest assistant step; the terminal one ends the task. */
+	let completedAt: number | undefined;
+	/** Model of the latest assistant step, resolved to a label when the task concludes. */
+	let terminal: { provider: string; model: string } | undefined;
 
 	const reset = () => {
 		steps = [];
 		streaming = undefined;
 		lastLiveAt = 0;
+		promptAt = undefined;
+		completedAt = undefined;
+		terminal = undefined;
 	};
 
 	const resetCalibration = () => {
@@ -170,6 +201,12 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setWorkingMessage();
 	};
 
+	/** OpenCode shows the model's display name and falls back to `provider/id`. */
+	const modelLabel = (ctx: ExtensionContext, ref: { provider: string; model: string }) => {
+		if (!ref.model) return ref.provider || undefined;
+		return ctx.modelRegistry.find(ref.provider, ref.model)?.name ?? `${ref.provider}/${ref.model}`;
+	};
+
 	pi.on("session_start", (_event, ctx) => {
 		reset();
 		resetCalibration();
@@ -178,22 +215,33 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("model_select", () => resetCalibration());
 
-	pi.on("agent_start", (_event, ctx) => {
-		reset();
-		restoreWorking(ctx);
-	});
-
 	pi.on("agent_settled", (_event, ctx) => {
 		// OpenCode draws its footer only on a terminal step, so the line lands once per task,
-		// after retries, compaction, and queued follow-ups have finished.
+		// after retries, compaction, and queued follow-ups have finished. Resetting here
+		// rather than on agent_start matters: agent.continue() re-emits agent_start for a
+		// retry or compaction, which must not restart the task measurement.
 		const value = measure(steps, undefined, Date.now());
-		if (value) pi.appendEntry(ENTRY_TYPE, value);
+		if (value) {
+			const durationMs =
+				promptAt !== undefined && completedAt !== undefined ? Math.max(0, completedAt - promptAt) : undefined;
+			const model = terminal ? modelLabel(ctx, terminal) : undefined;
+			const data: EntryData = { ...value };
+			if (durationMs !== undefined) data.durationMs = durationMs;
+			if (model !== undefined) data.model = model;
+			pi.appendEntry(ENTRY_TYPE, data);
+		}
 		reset();
 		restoreWorking(ctx);
 	});
 
 	pi.on("message_start", (event) => {
-		if (event.message.role !== "assistant") return;
+		const message = event.message;
+		if (message.role === "user" || message.role === "custom") {
+			// A task is anchored to its first input; a steer mid-run does not restart the clock.
+			if (promptAt === undefined) promptAt = message.timestamp;
+			return;
+		}
+		if (message.role !== "assistant") return;
 		// One assistant message is one provider request: a fresh step with a fresh request window.
 		streaming = { created: Date.now(), output: 0, chars: 0 };
 	});
@@ -223,13 +271,22 @@ export default function (pi: ExtensionAPI) {
 		steps.push(streaming);
 		calibration.push(streaming);
 		if (calibration.length > CALIBRATION_STEPS) calibration.splice(0, calibration.length - CALIBRATION_STEPS);
+		completedAt = now;
+		terminal = { provider: event.message.provider, model: event.message.model };
 		streaming = undefined;
 		showLive(ctx, now);
 	});
 
-	pi.registerEntryRenderer<Measurement>(ENTRY_TYPE, (entry, _options, theme) => {
-		const tps = entry.data?.tps;
-		if (typeof tps !== "number" || !Number.isFinite(tps) || tps <= 0) return undefined;
-		return new Text(theme.fg("dim", `· ${tps.toFixed(1)} tok/s`), 1, 0);
+	pi.registerEntryRenderer<EntryData>(ENTRY_TYPE, (entry, _options, theme) => {
+		const data = entry.data;
+		const tps = data?.tps;
+		if (!data || typeof tps !== "number" || !Number.isFinite(tps) || tps <= 0) return undefined;
+		const parts = [
+			data.model,
+			typeof data.durationMs === "number" ? formatDuration(data.durationMs) : undefined,
+			`${tps.toFixed(1)} tok/s`,
+		].filter((part): part is string => !!part);
+		// Entries written before model and time existed keep their leading separator.
+		return new Text(theme.fg("dim", parts.length > 1 ? parts.join(" · ") : `· ${parts[0]}`), 1, 0);
 	});
 }

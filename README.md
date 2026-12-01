@@ -57,10 +57,14 @@ dividing, weighting each step by its own provider-active time.
   In-flight tokens are estimated from streamed characters (calibrated against the last
   20 completed steps) unless the provider reports partial usage mid-stream, and the
   number is corrected against exact usage when the stream ends.
-- **Transcript:** one dim `· 191.4 tok/s` line when the task concludes. OpenCode draws
-  its assistant footer only on a terminal step, so the line lands once per task, after
-  every tool step, retry, and queued follow-up. It is stored as a custom session entry,
-  so it never reaches the model and still renders after `/resume`.
+- **Transcript:** one dim line when the task concludes, e.g.
+  `Hy4 flash · 23.6s · 191.4 tok/s`. The time is wall clock from the task's first input
+  to the terminal step's completion, so it includes TTFT and tool time, and is formatted
+  like OpenCode's `Locale.duration`; the model is its catalog display name, falling back
+  to `provider/id`. OpenCode draws its assistant footer only on a terminal step, so the
+  line lands once per task, after every tool step, retry, and queued follow-up. It is
+  stored as a custom session entry, so it never reaches the model and still renders after
+  `/resume`.
 
 As in OpenCode, a response that arrives in a single stream event has a decode window of
 only a few milliseconds, so its rate is a meaningless large number.
