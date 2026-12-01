@@ -20,12 +20,14 @@
  *
  * Display:
  * - Spinner row: `Working · 83.4 tok/s` while a response streams, computed over the last
- *   three seconds of output and repainted every 250 ms. Before the first token it counts
- *   the wait (`Working · first token in 2.1s`). In-flight tokens come from the provider's
- *   own accounting when it reports usage mid-stream, otherwise from streamed characters
- *   converted with a ratio learned from recent completed steps, falling back to three
- *   characters per token. A stalled stream decays to `0.0 tok/s` within one window; the
- *   default message returns when the step ends.
+ *   three seconds of output and repainted with the working spinner's frame cadence
+ *   (80 ms). Before the first token it counts from the prompt, or from the end of the
+ *   previous turn for a tool step, so request latency is included (`Working · first
+ *   token in 2.1s`). In-flight tokens come from the
+ *   provider's own accounting when it reports usage mid-stream, otherwise from streamed
+ *   characters converted with a ratio learned from recent completed steps, falling back
+ *   to three characters per token. A stalled stream decays to `0.0 tok/s` within one
+ *   window; the default message returns when the step ends.
  * - Transcript: one dim `Hy4 flash · 23.6s · 191.4 tok/s` line when the task concludes,
  *   matching OpenCode, which only draws its assistant footer on a terminal step. The time
  *   is wall clock from the task's first input to the terminal step's completion, formatted
@@ -52,11 +54,13 @@ const ENTRY_TYPE = "tokps";
 /** Trailing window behind the live meter, in milliseconds. */
 const LIVE_WINDOW_MS = 3_000;
 
-/** Live meter repaint interval, so a stalled stream visibly falls to zero. */
-const LIVE_TICK_MS = 250;
+/** Repaint cadence: Pi's working spinner animates every 80 ms (Loader.DEFAULT_INTERVAL_MS),
+ * so the meter's text changes on the same frames the spinner draws. */
+const LIVE_TICK_MS = 80;
 
-/** Youngest stream age the meter displays, so its first burst cannot print a bogus rate. */
-const LIVE_MIN_SPAN_MS = LIVE_TICK_MS;
+/** Youngest stream age the meter displays, so its first burst cannot print a bogus rate.
+ * While younger, the row keeps showing the frozen first-token time. */
+const LIVE_MIN_SPAN_MS = 250;
 
 /** Characters per output token until a completed step calibrates the ratio. Agentic output
  * (tool-call JSON, hidden reasoning) sits well below prose's ~4. */
@@ -176,7 +180,6 @@ export default function (pi: ExtensionAPI) {
 	let samples: Sample[] = [];
 	let ticker: ReturnType<typeof setInterval> | undefined;
 	let workingText: string | undefined;
-	let lastLiveAt = 0;
 	/** Characters per token used for the live estimate, fixed for the current step. */
 	let ratio = FALLBACK_CHARS_PER_TOKEN;
 	/** Cumulative output tokens the provider last reported mid-stream. */
@@ -189,6 +192,11 @@ export default function (pi: ExtensionAPI) {
 	let completedAt: number | undefined;
 	/** Model of the latest assistant step, resolved to a label when the task concludes. */
 	let terminal: { provider: string; model: string } | undefined;
+	/** When the current request began waiting for its first token: the prompt, or the end of
+	 * the previous turn. Unlike the step's request window, this includes request latency. */
+	let waitingSince: number | undefined;
+	/** First-token latency of the current step, frozen when the token arrives. */
+	let ttftMs: number | undefined;
 
 	const restoreWorking = (ctx: ExtensionContext) => {
 		if (!ctx.hasUI) return;
@@ -203,14 +211,23 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const paintLive = (ctx: ExtensionContext, now: number) => {
-		if (!ctx.hasUI || !streaming) return;
-		const cutoff = now - LIVE_WINDOW_MS;
-		while (samples.length > 0 && samples[0].at <= cutoff) samples.shift();
-		const rate = liveRate(samples, streaming.firstToken, now);
-		const text =
-			rate !== undefined
-				? `Working · ${rate.toFixed(1)} tok/s`
-				: `Working · first token in ${formatDuration((streaming.firstToken ?? now) - streaming.created)}`;
+		if (!ctx.hasUI) return;
+		let text: string;
+		if (streaming?.firstToken === undefined) {
+			// Still waiting for output: count from the prompt or the end of the previous turn,
+			// so request latency and prefill are visible instead of only the stream's age.
+			const since = waitingSince ?? streaming?.created;
+			if (since === undefined) return;
+			text = `Working · first token in ${formatDuration(now - since)}`;
+		} else {
+			const cutoff = now - LIVE_WINDOW_MS;
+			while (samples.length > 0 && samples[0].at <= cutoff) samples.shift();
+			const rate = liveRate(samples, streaming.firstToken, now);
+			text =
+				rate !== undefined
+					? `Working · ${rate.toFixed(1)} tok/s`
+					: `Working · first token in ${formatDuration(ttftMs ?? 0)}`;
+		}
 		if (text === workingText) return;
 		workingText = text;
 		ctx.ui.setWorkingMessage(text);
@@ -223,12 +240,15 @@ export default function (pi: ExtensionAPI) {
 		ticker = timer;
 	};
 
-	const resetStream = () => {
-		stopTicker();
+	const clearSamples = () => {
 		samples = [];
-		lastLiveAt = 0;
 		reported = 0;
 		estimated = 0;
+	};
+
+	const resetStream = () => {
+		stopTicker();
+		clearSamples();
 	};
 
 	const reset = () => {
@@ -237,6 +257,8 @@ export default function (pi: ExtensionAPI) {
 		promptAt = undefined;
 		completedAt = undefined;
 		terminal = undefined;
+		waitingSince = undefined;
+		ttftMs = undefined;
 		resetStream();
 	};
 
@@ -259,6 +281,14 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", () => stopTicker());
 
 	pi.on("model_select", () => resetCalibration());
+
+	pi.on("turn_start", (event, ctx) => {
+		// A request is about to be sent: from the prompt for the first turn, or right after the
+		// previous turn's tool results for a later one. The first-token counter starts here.
+		waitingSince = event.timestamp;
+		ttftMs = undefined;
+		startTicker(ctx);
+	});
 
 	pi.on("agent_settled", (_event, ctx) => {
 		// OpenCode draws its footer only on a terminal step, so the line lands once per task,
@@ -284,24 +314,29 @@ export default function (pi: ExtensionAPI) {
 		if (message.role === "user" || message.role === "custom") {
 			// A task is anchored to its first input; a steer mid-run does not restart the clock.
 			if (promptAt === undefined) promptAt = message.timestamp;
+			// The reply's wait starts when this input was created, including queued time.
+			waitingSince = message.timestamp;
 			return;
 		}
 		if (message.role !== "assistant") return;
-		resetStream();
+		clearSamples();
 		// One assistant message is one provider request: a fresh step with a fresh request window.
 		streaming = { created: Date.now(), output: 0, chars: 0 };
 		ratio = charsPerToken(calibration);
-		// The ticker starts before the first token, so the row can show the wait.
 		startTicker(ctx);
 	});
 
-	pi.on("message_update", (event, ctx) => {
+	// Samples are collected on every delta; the spinner-cadence ticker does the painting,
+	// so the text changes exactly on the frames the working spinner draws.
+	pi.on("message_update", (event) => {
 		if (event.message.role !== "assistant" || !streaming) return;
 		const update = event.assistantMessageEvent;
 		const now = Date.now();
 		const text = delta(update);
-		if (streaming.firstToken === undefined && (startsOutput(update) || text !== undefined))
+		if (streaming.firstToken === undefined && (startsOutput(update) || text !== undefined)) {
 			streaming.firstToken = now;
+			ttftMs = now - (waitingSince ?? streaming.created);
+		}
 		if (text !== undefined) streaming.chars += text.length;
 
 		// Prefer the provider's own accounting when it reports usage mid-stream: its delta
@@ -317,10 +352,6 @@ export default function (pi: ExtensionAPI) {
 			estimated += gained;
 			if (gained > 0) samples.push({ at: now, tokens: gained });
 		}
-
-		if (now - lastLiveAt < LIVE_TICK_MS) return;
-		lastLiveAt = now;
-		paintLive(ctx, now);
 	});
 
 	pi.on("message_end", (event, ctx) => {
