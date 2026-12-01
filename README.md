@@ -52,11 +52,14 @@ measured from its first streamed output token to the end of the response body, s
 time-to-first-token never dilutes the rate; a turn sums tokens and decode windows before
 dividing, weighting each step by its own provider-active time.
 
-- **Spinner row:** the live rate while a response streams, e.g. `Working · 83.4 tok/s`,
-  so no extra footer line appears; the default message returns when the run settles.
-  In-flight tokens are estimated from streamed characters (calibrated against the last
-  20 completed steps) unless the provider reports partial usage mid-stream, and the
-  number is corrected against exact usage when the stream ends.
+- **Spinner row:** a live speedometer, e.g. `Working · 83.4 tok/s`: tokens over the last
+  three seconds of streaming, repainted every 250 ms. Before the first token it counts the
+  wait (`Working · first token in 2.1s`). It swings with the stream and decays to
+  `0.0 tok/s` when output stalls, instead of holding a cumulative average; the default
+  message returns when the step ends. In-flight tokens come from the provider's own
+  accounting when it reports usage mid-stream, otherwise from streamed characters and a
+  ratio calibrated against the last 20 completed steps (falling back to 3 chars/token), so
+  the meter's scale is an estimate and need not match the exact transcript number.
 - **Transcript:** one dim line when the task concludes, e.g.
   `Hy4 flash · 23.6s · 191.4 tok/s`. The time is wall clock from the task's first input
   to the terminal step's completion, so it includes TTFT and tool time, and is formatted
