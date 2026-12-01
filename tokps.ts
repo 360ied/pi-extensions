@@ -14,13 +14,14 @@
  *   tokens.output + tokens.reasoning      ~ usage.output (already includes reasoning)
  *
  * Display:
- * - Footer status line: the live rate while a response streams, cleared when the run
- *   settles. In-flight tokens are estimated from streamed characters (calibrated by
- *   recent completed steps) unless the provider reports partial usage mid-stream; the
- *   number is corrected against exact usage when the stream ends.
- * - Transcript: a dim `· 60.0 tok/s` line after each step, mirroring OpenCode's
- *   assistant footer. It is a custom session entry, so it never reaches the model and
- *   the stored value still renders after /resume.
+ * - Spinner row: while a response streams, the working message becomes
+ *   `Working · 83.4 tok/s`, so no extra footer line appears. In-flight tokens are
+ *   estimated from streamed characters (calibrated by recent completed steps) unless
+ *   the provider reports partial usage mid-stream; the number is corrected against exact
+ *   usage when the stream ends, and the default message returns when the run settles.
+ * - Transcript: one dim `· 191.4 tok/s` line when the task concludes, matching OpenCode,
+ *   which only draws its assistant footer on a terminal step. It is a custom session
+ *   entry, so it never reaches the model and still renders after /resume.
  *
  * As in OpenCode, a response that arrives in a single stream event has a decode window
  * of only a few milliseconds, so its rate is a meaningless large number.
@@ -35,7 +36,6 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text } from "@earendil-works/pi-tui";
 
 const ENTRY_TYPE = "tokps";
-const STATUS_KEY = "tokps";
 
 /** Footer refresh cadence while streaming. OpenCode has no live value; this only smooths the display. */
 const LIVE_INTERVAL_MS = 250;
@@ -142,7 +142,7 @@ export default function (pi: ExtensionAPI) {
 	let steps: Step[] = [];
 	let calibration: Step[] = [];
 	let streaming: Step | undefined;
-	let status: string | undefined;
+	let workingText: string | undefined;
 	let lastLiveAt = 0;
 
 	const reset = () => {
@@ -155,36 +155,41 @@ export default function (pi: ExtensionAPI) {
 		calibration = [];
 	};
 
-	const paint = (ctx: ExtensionContext, text: string | undefined) => {
-		if (!ctx.hasUI || text === status) return;
-		status = text;
-		ctx.ui.setStatus(STATUS_KEY, text);
-	};
-
-	const paintMeasurement = (ctx: ExtensionContext, now: number) => {
+	const showLive = (ctx: ExtensionContext, now: number) => {
 		if (!ctx.hasUI) return;
 		const value = measure(steps, streaming, now, calibration);
-		paint(ctx, value ? ctx.ui.theme.fg("dim", `· ${value.tps.toFixed(1)} tok/s`) : undefined);
+		const text = value ? `Working · ${value.tps.toFixed(1)} tok/s` : undefined;
+		if (text === workingText) return;
+		workingText = text;
+		ctx.ui.setWorkingMessage(text);
+	};
+
+	const restoreWorking = (ctx: ExtensionContext) => {
+		if (!ctx.hasUI) return;
+		workingText = undefined;
+		ctx.ui.setWorkingMessage();
 	};
 
 	pi.on("session_start", (_event, ctx) => {
 		reset();
 		resetCalibration();
-		// The host may have dropped extension statuses; force the next paint through.
-		status = undefined;
-		if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
+		restoreWorking(ctx);
 	});
 
 	pi.on("model_select", () => resetCalibration());
 
 	pi.on("agent_start", (_event, ctx) => {
 		reset();
-		paint(ctx, undefined);
+		restoreWorking(ctx);
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
+		// OpenCode draws its footer only on a terminal step, so the line lands once per task,
+		// after retries, compaction, and queued follow-ups have finished.
+		const value = measure(steps, undefined, Date.now());
+		if (value) pi.appendEntry(ENTRY_TYPE, value);
 		reset();
-		paint(ctx, undefined);
+		restoreWorking(ctx);
 	});
 
 	pi.on("message_start", (event) => {
@@ -206,7 +211,7 @@ export default function (pi: ExtensionAPI) {
 		if (typeof output === "number" && output > 0) streaming.live = output;
 		if (now - lastLiveAt < LIVE_INTERVAL_MS) return;
 		lastLiveAt = now;
-		paintMeasurement(ctx, now);
+		showLive(ctx, now);
 	});
 
 	pi.on("message_end", (event, ctx) => {
@@ -219,14 +224,7 @@ export default function (pi: ExtensionAPI) {
 		calibration.push(streaming);
 		if (calibration.length > CALIBRATION_STEPS) calibration.splice(0, calibration.length - CALIBRATION_STEPS);
 		streaming = undefined;
-		paintMeasurement(ctx, now);
-	});
-
-	pi.on("turn_end", (event) => {
-		// The step's tool results are persisted by now, so the line lands under the whole step.
-		const value = measure(steps, undefined, Date.now());
-		if (!value) return;
-		return { entries: event.entries.concat({ type: "custom", customType: ENTRY_TYPE, data: value }) };
+		showLive(ctx, now);
 	});
 
 	pi.registerEntryRenderer<Measurement>(ENTRY_TYPE, (entry, _options, theme) => {

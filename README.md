@@ -7,7 +7,7 @@ TypeScript files that hook the agent loop, the footer, and the provider registry
 | --- | --- |
 | [`omp-notify.ts`](omp-notify.ts) | Desktop notifications when a run settles or Pi is waiting for input. |
 | [`opencode-go-live.ts`](opencode-go-live.ts) | Registers an `opencode-go` provider that pulls its live model catalog. |
-| [`tokps.ts`](tokps.ts) | Tokens/second counter, ported from OpenCode: live footer rate plus a per-step line in the transcript. |
+| [`tokps.ts`](tokps.ts) | Tokens/second counter, ported from OpenCode: live rate in the working row plus one line per task in the transcript. |
 
 ## Install
 
@@ -52,13 +52,15 @@ measured from its first streamed output token to the end of the response body, s
 time-to-first-token never dilutes the rate; a turn sums tokens and decode windows before
 dividing, weighting each step by its own provider-active time.
 
-- **Footer:** the live rate while a response streams, cleared when the run settles.
+- **Spinner row:** the live rate while a response streams, e.g. `Working · 83.4 tok/s`,
+  so no extra footer line appears; the default message returns when the run settles.
   In-flight tokens are estimated from streamed characters (calibrated against the last
   20 completed steps) unless the provider reports partial usage mid-stream, and the
   number is corrected against exact usage when the stream ends.
-- **Transcript:** a dim `· 60.0 tok/s` line after each step, mirroring OpenCode's
-  assistant footer. It is stored as a custom session entry, so it never reaches the model
-  and still renders after `/resume`.
+- **Transcript:** one dim `· 191.4 tok/s` line when the task concludes. OpenCode draws
+  its assistant footer only on a terminal step, so the line lands once per task, after
+  every tool step, retry, and queued follow-up. It is stored as a custom session entry,
+  so it never reaches the model and still renders after `/resume`.
 
 As in OpenCode, a response that arrives in a single stream event has a decode window of
 only a few milliseconds, so its rate is a meaningless large number.
