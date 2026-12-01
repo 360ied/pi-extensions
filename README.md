@@ -1,0 +1,68 @@
+# pi-extensions
+
+Personal extensions for [Pi](https://github.com/earendil-works/pi) — small, dependency-free
+TypeScript files that hook the agent loop, the footer, and the provider registry.
+
+| Extension | What it does |
+| --- | --- |
+| [`omp-notify.ts`](omp-notify.ts) | Desktop notifications when a run settles or Pi is waiting for input. |
+| [`opencode-go-live.ts`](opencode-go-live.ts) | Registers an `opencode-go` provider that pulls its live model catalog. |
+| [`tokps.ts`](tokps.ts) | Tokens/second counter, ported from OpenCode: live footer rate plus a per-step line in the transcript. |
+
+## Install
+
+Drop a file into your Pi extensions directory (or symlink it) and restart Pi:
+
+```sh
+ln -s "$PWD/tokps.ts" ~/.pi/agent/extensions/tokps.ts
+```
+
+Each file is self-contained and has no runtime dependencies beyond Pi's own packages
+(`Node >= 22`).
+
+## omp-notify
+
+Completion / input-waiting toasts for one specific setup: `foot` + `tmux`
+(`allow-passthrough off`, `monitor-bell on`) on Linux with `notify-send` and a D-Bus
+session bus. Delivery per toast is BEL on stdout plus a detached `notify-send`; nothing
+else, because every other in-band escape sequence is dead code under those settings.
+
+- `agent_settled` (falls back to `agent_end` on older hosts) → "Complete" toast.
+- `agent_settled` after a failed run → "Stopped with error" toast.
+- `ui_prompt_start` or an ask-like `tool_call` → "Waiting for input" toast.
+- Aborted runs stay silent, and child sessions in a pi-subagents runner
+  (`PI_SUBAGENT_CHILD=1`) never toast.
+
+Behaviour toggles are constants at the top of the file: edit and reload.
+
+## opencode-go-live
+
+Registers the `opencode-go` provider and refreshes its model list from
+`https://opencode.ai/inference/go/v1/models` — names, endpoints, modalities, reasoning
+support, price tiers, and context/output limits. It maps each OpenCode API flavor onto
+the matching Pi adapter (`openai-completions`, `openai-responses`,
+`anthropic-messages`, Google `generate-content`) and preserves Pi's hand-tuned transport
+metadata across upstream model renames. Without network access or a credential it falls
+back to the stored or built-in catalog.
+
+## tokps
+
+Reproduces OpenCode's tokens/second arithmetic on the marks Pi exposes. A step is
+measured from its first streamed output token to the end of the response body, so
+time-to-first-token never dilutes the rate; a turn sums tokens and decode windows before
+dividing, weighting each step by its own provider-active time.
+
+- **Footer:** the live rate while a response streams, cleared when the run settles.
+  In-flight tokens are estimated from streamed characters (calibrated against the last
+  20 completed steps) unless the provider reports partial usage mid-stream, and the
+  number is corrected against exact usage when the stream ends.
+- **Transcript:** a dim `· 60.0 tok/s` line after each step, mirroring OpenCode's
+  assistant footer. It is stored as a custom session entry, so it never reaches the model
+  and still renders after `/resume`.
+
+As in OpenCode, a response that arrives in a single stream event has a decode window of
+only a few milliseconds, so its rate is a meaningless large number.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
